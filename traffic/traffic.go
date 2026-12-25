@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -170,6 +171,58 @@ type Traffic struct {
 	// transparent-passthrough paths honor it (go-mitmproxy's getUpstreamConn),
 	// so no host escapes it. Hot-swappable at runtime via SetUpstreamProxy.
 	upstream atomic.Pointer[url.URL]
+	// bodySeal/bodyOpen optionally encrypt recorded heads/bodies at rest with a
+	// per-task key (set by the task proxy from the task vault). When set, FTS
+	// indexing is skipped for encrypted rows because the index would otherwise
+	// contain plaintext.
+	cipherMu sync.RWMutex
+	bodySeal func([]byte) ([]byte, error)
+	bodyOpen func([]byte) ([]byte, error)
+}
+
+const sealedPrefix = "AF1:"
+
+// SetBodyCipher installs an at-rest encryption pair for recorded heads/bodies.
+func (t *Traffic) SetBodyCipher(seal, open func([]byte) ([]byte, error)) {
+	t.cipherMu.Lock()
+	t.bodySeal, t.bodyOpen = seal, open
+	t.cipherMu.Unlock()
+}
+
+func (t *Traffic) cipherPair() (seal, open func([]byte) ([]byte, error)) {
+	t.cipherMu.RLock()
+	defer t.cipherMu.RUnlock()
+	return t.bodySeal, t.bodyOpen
+}
+
+func sealTextWith(seal func([]byte) ([]byte, error), s string) string {
+	if s == "" {
+		return ""
+	}
+	ct, err := seal([]byte(s))
+	if err != nil {
+		log.Printf("[traffic] 加密正文失败: %v", err)
+		return sealedPrefix
+	}
+	return sealedPrefix + base64.StdEncoding.EncodeToString(ct)
+}
+
+func openTextWith(open func([]byte) ([]byte, error), s string) string {
+	if !strings.HasPrefix(s, sealedPrefix) {
+		return s
+	}
+	if open == nil {
+		return "[encrypted: vault key unavailable]"
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(s, sealedPrefix))
+	if err != nil {
+		return "[encrypted: malformed]"
+	}
+	pt, err := open(raw)
+	if err != nil {
+		return "[encrypted: vault key unavailable]"
+	}
+	return string(pt)
 }
 
 // Open initializes the traffic tree, blob store and SQLite index under dir.
@@ -464,8 +517,18 @@ func (t *Traffic) record(f *mproxy.Flow) {
 	respHead := fmt.Sprintf("HTTP %d\n%s", f.Response.StatusCode, headerLines(f.Response.Header))
 	// Bodies are spilled before the transaction opens: blob writes are filesystem
 	// work and must not sit inside the SQLite write lock.
-	reqB := t.spill(f.Request.Body, f.Request.Header.Get("Content-Type"))
-	respB := t.spill(f.Response.Body, ct)
+	seal, _ := t.cipherPair()
+	encrypted := seal != nil
+	var reqB, respB storedBody
+	if encrypted {
+		reqHead = sealTextWith(seal, reqHead)
+		respHead = sealTextWith(seal, respHead)
+		reqB = t.spillSealed(f.Request.Body, seal)
+		respB = t.spillSealed(f.Response.Body, seal)
+	} else {
+		reqB = t.spill(f.Request.Body, f.Request.Header.Get("Content-Type"))
+		respB = t.spill(f.Response.Body, ct)
+	}
 
 	tx, err := t.db.Begin()
 	if err != nil {
@@ -507,7 +570,7 @@ VALUES(?,?,?,?,?,?,?)`,
 		}
 	}
 
-	if t.fts {
+	if t.fts && !encrypted {
 		// The index is fed from memory, so a body that spilled to _blobs is still
 		// fully searchable even though only its preview is stored inline.
 		idx := strings.Join([]string{url, reqHead, reqB.index, respHead, respB.index}, "\n")
@@ -520,6 +583,43 @@ VALUES(?,?,?,?,?,?,?)`,
 	if err := tx.Commit(); err != nil {
 		log.Printf("[traffic] 记录 %s 失败（提交）：%v", url, err)
 	}
+}
+
+// spillSealed stores an encrypted body. The blob (when the ciphertext exceeds
+// maxInlineBody) and the inline preview both contain only ciphertext; FTS
+// indexing is skipped so plaintext never reaches ex_fts.
+func (t *Traffic) spillSealed(body []byte, seal func([]byte) ([]byte, error)) storedBody {
+	if len(body) == 0 {
+		return storedBody{}
+	}
+	ct, err := seal(body)
+	if err != nil {
+		log.Printf("[traffic] 加密正文失败: %v", err)
+		return storedBody{}
+	}
+	enc := []byte(sealedPrefix + base64.StdEncoding.EncodeToString(ct))
+	if len(enc) <= maxInlineBody {
+		return storedBody{inline: enc}
+	}
+	sum := sha256.Sum256(enc)
+	h := hex.EncodeToString(sum[:])
+	blobDir := filepath.Join(t.dir, "_blobs", "sha256", h[:2])
+	if err := os.MkdirAll(blobDir, 0o755); err != nil {
+		log.Printf("[traffic] 创建 blob 目录失败：%v", err)
+		return storedBody{inline: enc[:blobPreview]}
+	}
+	blobPath := filepath.Join(blobDir, h+".bin")
+	if _, err := os.Stat(blobPath); os.IsNotExist(err) {
+		if err := os.WriteFile(blobPath, enc, 0o644); err != nil {
+			log.Printf("[traffic] 写 blob %s 失败：%v", h, err)
+			return storedBody{inline: enc[:blobPreview]}
+		}
+	}
+	preview := enc
+	if len(preview) > blobPreview {
+		preview = preview[:blobPreview]
+	}
+	return storedBody{inline: preview, hash: h}
 }
 
 // storedBody is one body after the inline/spill decision: inline is what goes in
@@ -969,6 +1069,13 @@ func (t *Traffic) Get(id string) (req, resp string, err error) {
 FROM exchange_bodies b JOIN exchanges e ON e.id=b.id WHERE b.id=?`, id).
 		Scan(&reqHead, &reqBody, &reqBlob, &respHead, &respBody, &respBlob, &reqLen, &respLen)
 	if err == nil {
+		if _, open := t.cipherPair(); open != nil || strings.HasPrefix(reqHead, sealedPrefix) || strings.HasPrefix(respHead, sealedPrefix) ||
+			strings.HasPrefix(string(reqBody), sealedPrefix) || strings.HasPrefix(string(respBody), sealedPrefix) {
+			reqHead = openTextWith(open, reqHead)
+			respHead = openTextWith(open, respHead)
+			reqBody = []byte(openTextWith(open, string(reqBody)))
+			respBody = []byte(openTextWith(open, string(respBody)))
+		}
 		return assembleRaw(reqHead, reqBody, reqBlob, reqLen), assembleRaw(respHead, respBody, respBlob, respLen), nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {

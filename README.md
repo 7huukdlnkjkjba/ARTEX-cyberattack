@@ -1,8 +1,7 @@
 <div align="center">
+<img src="https://github.com/7huukdlnkjkjba/ARTEX-cyberattack/blob/main/aptex-banne.png"  width="680" alt="7huukdlnkjkjba/ARTEX-cyberattack"/>
 
-# ARTEX
-
-AI 自主渗透测试系统（Go 后端 + Next.js 前端）
+  AI 自主渗透测试系统（Go 后端 + Next.js 前端）
 
 </div>
 

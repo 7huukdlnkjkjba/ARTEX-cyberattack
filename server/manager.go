@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/antiforensics"
 	"github.com/Autumn-27/artex/config"
 	pgdb "github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/enrich"
@@ -60,6 +61,7 @@ type Task struct {
 	DeadlineAt           int64                  `json:"deadline_at,omitempty"`
 	Store                *pgdb.ExplorationStore `json:"-"`
 	Guard                *guard.Guard           `json:"-"`
+	vault                *antiforensics.Vault   `json:"-"`
 	notify               chan struct{}
 	lifecycleMu          sync.RWMutex
 	llmMu                sync.RWMutex
@@ -119,6 +121,7 @@ func (t *Task) updateLifecycle(update func(*taskLifecycleState)) {
 	}
 	t.lifecycleMu.Lock()
 	state := t.lifecycleSnapshotLocked()
+	wasTerminal := isTerminalStatus(state.Status)
 	update(&state)
 	t.Name = state.Name
 	t.PinnedAt = state.PinnedAt
@@ -135,6 +138,9 @@ func (t *Task) updateLifecycle(update func(*taskLifecycleState)) {
 	t.CategoryID = cloneInt64Ptr(state.CategoryID)
 	t.CategoryName = state.CategoryName
 	t.lifecycleMu.Unlock()
+	if !wasTerminal && isTerminalStatus(state.Status) {
+		t.destroyVault()
+	}
 }
 
 type taskLLMState struct {
@@ -454,6 +460,15 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 			log.Printf("[taskproxy] 端口池非法,按任务 MITM 关闭: %v", err)
 		} else {
 			m.taskProxy = newTaskProxyManager(dir, pgdb.NewTunnelStore(pg), m.GlobalProxy, m.torPool, pmin, pmax)
+			m.taskProxy.vaultForTask = func(id int64) *antiforensics.Vault {
+				m.mu.RLock()
+				task := m.tasks[strconv.FormatInt(id, 10)]
+				m.mu.RUnlock()
+				if task == nil {
+					return nil
+				}
+				return task.Vault()
+			}
 		}
 	}
 	m.syncBrowserMCPProxy()
@@ -886,6 +901,9 @@ func (m *Manager) Close() error {
 	if m.traffic != nil {
 		m.traffic.Close()
 	}
+	for _, task := range m.tasks {
+		task.destroyVault()
+	}
 	return m.pg.Close()
 }
 
@@ -934,6 +952,7 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 	g.SetRoE(newRoEConfig(pg))
 	g.SetEgress(eg)
 	g.SetTarpit(newTarpitConfig(pg, store))
+	vault, _ := antiforensics.NewVault()
 	return &Task{
 		ID: strconv.FormatInt(pt.ID, 10), ExpID: pt.ExplorationID,
 		Name:       pt.Name,
@@ -951,7 +970,7 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		TimeoutSeconds: pt.TimeoutSeconds, PlanHeartbeatSeconds: pt.PlanHeartbeatSeconds,
 		CoverageEnabled: pt.CoverageEnabled,
 		FirstRunAt:      unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
-		Store: store, Guard: g, notify: make(chan struct{}, 1),
+		Store: store, Guard: g, vault: vault, notify: make(chan struct{}, 1),
 	}
 }
 
@@ -1617,7 +1636,11 @@ func rollbackTaskDelete(cause error, trafficStage *traffic.HostDeleteStage, file
 
 func (m *Manager) forgetTask(id string, numericID int64) {
 	m.mu.Lock()
+	removed := m.tasks[id]
 	delete(m.tasks, id)
+	if removed != nil {
+		removed.destroyVault()
+	}
 	for _, task := range m.tasks {
 		task.updateLifecycle(func(state *taskLifecycleState) {
 			kept := make([]int64, 0, len(state.SourceTaskIDs))

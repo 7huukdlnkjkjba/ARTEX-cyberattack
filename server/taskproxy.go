@@ -18,12 +18,15 @@ import (
 	"encoding/json"
 	"log"
 	"net"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/antiforensics"
+	"github.com/Autumn-27/artex/antiforensics/netcloak"
 	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/artex/tunnel"
 )
@@ -47,6 +50,9 @@ type taskProxyManager struct {
 	store       tunnelLister  // 隧道台账(上游选择的数据源)
 	globalProxy func() string // 无隧道时的回落上游(Manager.GlobalProxy,每轮读)
 	torPool     *tunnel.TorPool // TorPool 实例(无隧道且无全局代理时作为上游)
+	cloak       *netcloak.Proxy // 可选的域前置本地代理(ARTEX_AF_FRONT_MAP 启用)
+	cloakURL    string
+	vaultForTask func(int64) *antiforensics.Vault // 任务 vault,用于录制正文加密
 	portMin     int           // 实例监听端口池(默认 21100-21199,见 config.TaskProxyPortRange)
 	portMax     int
 	mu          sync.Mutex
@@ -54,10 +60,32 @@ type taskProxyManager struct {
 }
 
 func newTaskProxyManager(dir string, store tunnelLister, globalProxy func() string, torPool *tunnel.TorPool, portMin, portMax int) *taskProxyManager {
-	return &taskProxyManager{
+	m := &taskProxyManager{
 		dir: filepath.Join(dir, "traffic-tasks"), store: store, globalProxy: globalProxy,
 		torPool: torPool, portMin: portMin, portMax: portMax, proxies: map[int64]*taskProxyInst{},
 	}
+	if fronts := parseFrontMap(os.Getenv("ARTEX_AF_FRONT_MAP")); len(fronts) > 0 {
+		p, err := netcloak.StartProxy(fronts)
+		if err != nil {
+			log.Printf("[taskproxy] netcloak 域前置代理启动失败: %v", err)
+		} else {
+			m.cloak, m.cloakURL = p, p.URL()
+			log.Printf("[taskproxy] netcloak 域前置代理就绪 %s (%d 个目标映射)", m.cloakURL, len(fronts))
+		}
+	}
+	return m
+}
+
+// parseFrontMap parses "target=front,target2=front2".
+func parseFrontMap(raw string) map[string]string {
+	out := map[string]string{}
+	for _, pair := range strings.Split(raw, ",") {
+		parts := strings.SplitN(strings.TrimSpace(pair), "=", 2)
+		if len(parts) == 2 && parts[0] != "" && parts[1] != "" {
+			out[strings.TrimSpace(parts[0])] = strings.TrimSpace(parts[1])
+		}
+	}
+	return out
 }
 
 // pickUpstream 选任务上游:最新(id 最大)的 alive socks 隧道入口;无可用隧道
@@ -65,6 +93,15 @@ func newTaskProxyManager(dir string, store tunnelLister, globalProxy func() stri
 // 选第一个健康 TorPool 实例作为 SOCKS5 上游。portfwd 不是上游形态,跳过。
 // suo5 入口带 --auth 鉴权,上游 URL 必须内嵌 user:pass（台账 deploy_params 里有）。纯函数。
 func pickUpstream(recs []*db.TunnelRecord, globalProxy string, torPool *tunnel.TorPool) string {
+	return pickUpstreamWithCloak(recs, globalProxy, torPool, "")
+}
+
+// pickUpstreamWithCloak adds the optional domain-fronting cloak proxy ahead of
+// tunnels, global proxy, TorPool and direct dial.
+func pickUpstreamWithCloak(recs []*db.TunnelRecord, globalProxy string, torPool *tunnel.TorPool, cloakURL string) string {
+	if cloakURL != "" {
+		return cloakURL
+	}
 	bestID := int64(-1)
 	socksPort := 0
 	var user, pass string
@@ -113,7 +150,7 @@ func (m *taskProxyManager) resolveUpstream(ctx context.Context, taskID int64) (s
 	if m.globalProxy != nil {
 		gp = m.globalProxy()
 	}
-	return pickUpstream(recs, gp, m.torPool), nil
+	return pickUpstreamWithCloak(recs, gp, m.torPool, m.cloakURL), nil
 }
 
 // Socks5ForTask returns the task's current SOCKS5 upstream, if any. Raw TCP
@@ -182,6 +219,11 @@ func (m *taskProxyManager) buildLocked(ctx context.Context, taskID int64) (*task
 		net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
 	if err != nil {
 		return nil, err
+	}
+	if m.vaultForTask != nil {
+		if v := m.vaultForTask(taskID); v != nil {
+			tr.SetBodyCipher(v.Seal, v.Open)
+		}
 	}
 	inst := &taskProxyInst{tr: tr, port: port}
 	if up, err := m.resolveUpstream(ctx, taskID); err != nil {
@@ -271,5 +313,10 @@ func (m *taskProxyManager) Close() {
 		if err := inst.tr.Close(); err != nil {
 			log.Printf("[taskproxy] 任务 %d MITM 实例关闭: %v", id, err)
 		}
+	}
+	if m.cloak != nil {
+		_ = m.cloak.Close()
+		m.cloak = nil
+		m.cloakURL = ""
 	}
 }
