@@ -1026,7 +1026,7 @@ export const api = {
       account_id: account_id ?? 0,
     }),
   freePoolToggle: (enabled: boolean) =>
-    post<{ ok: boolean; enabled?: boolean; activated?: string }>("/llm/free-pool/enabled", { enabled }),
+    post<{ ok: boolean; enabled?: boolean; activated?: string; warning?: string }>("/llm/free-pool/enabled", { enabled }),
   // 清除熔断，让下一次调用立刻重试该配置；不传 id = 全部清除。
   resetLLMPool: (id?: string) => post<LLMPoolStatus>("/llm/pool/reset", { id: id ? Number(id) : 0 }),
   // 全局重试策略（五层各自的次数+间隔）。全 0 = 全部走内置默认。
@@ -1414,4 +1414,3 @@ export const api = {
   credentials: (taskId?: string) =>
     get<{ items: Credential[] }>(`/credentials${taskQuery(taskId)}`).then((r) => arr(r.items)),
 };
-
