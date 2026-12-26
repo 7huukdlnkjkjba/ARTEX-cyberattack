@@ -86,6 +86,13 @@ type Server struct {
 	// cleared alongside chatBusy under chatMu. Aborting a run does NOT touch the P3
 	// trigger queue — the drain goroutine simply proceeds to the next queued fire.
 	chatCancel map[string]context.CancelCauseFunc
+	// chatTaskBindings maps a chat conversation session id ("conv-<id>") to the
+	// task that conversation's agent most recently spawned. spawn_task writes it;
+	// task-scoped domain tools injected into chat agents (shared server-level
+	// ToolSet, taskID=0) read it as the fallback current task. In-memory like
+	// chatBusy: a restart drops it and the agent can spawn/bind again.
+	chatBindMu       sync.Mutex
+	chatTaskBindings map[string]*agent.TaskBinding
 
 	// triggerQ buffers P3 trigger fires PER AGENT. A per-agent "pump" launches runs up
 	// to a concurrency limit derived from the agent's策略: serial → limit 1 (+ optional
@@ -159,7 +166,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		log.Fatalf("[auth] JWT key: %v", err)
 	}
 	s := &Server{m: m, engine: NewEngine(m), ctx: ctx, skillDir: skillDir, jwtKey: key, chatBusy: map[string]bool{},
-		chatCancel: map[string]context.CancelCauseFunc{}, triggerQ: map[string][]triggeredRun{},
+		chatCancel: map[string]context.CancelCauseFunc{}, chatTaskBindings: map[string]*agent.TaskBinding{}, triggerQ: map[string][]triggeredRun{},
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{},
 		profChatAgents: map[int64]*agent.ChatAgent{},
 		provByProfile:  map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg),
@@ -284,7 +291,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		s.initReverse(dataDir)     // 期 5 反弹 handler:penelope 受管进程 + 上期 reverse 会话诚实标 dead
 		s.seedReverseTools()       // reverse_listen 工具 seed 进 tools 表(默认绑 worker)
 		s.seedMSFTools()           // Metasploit 决策层工具 seed 进 tools 表(默认绑 worker)
-	s.seedWAFBypassTools()      // 通用 WAF 绕过引擎 seed 进 tools 表(默认绑 worker)
+		s.seedWAFBypassTools()     // 通用 WAF 绕过引擎 seed 进 tools 表(默认绑 worker)
 		if err := s.seedFindingRetester(); err != nil {
 			log.Printf("[retester] seed: %v", err)
 		}
@@ -612,7 +619,8 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 	s.chatAgent.SetGuard(s.agentGuard())
 	s.chatAgent.SetNonStreaming(nonStreamingResolver(cfg))
 	s.chatAgent.SetMaxTokens(maxTokensResolver(cfg))
-	s.chatAgent.SetNoaEnabled(s.m.NoaCompactionEnabled) // 实验功能:noa 上下文压缩(每 run 读)
+	s.chatAgent.SetNoaEnabled(s.m.NoaCompactionEnabled)   // 实验功能:noa 上下文压缩(每 run 读)
+	s.chatAgent.SetTaskBindingResolver(s.chatTaskBinding) // spawn_task 回写的当前任务(按会话隔离)
 	s.llmProv = prov
 	s.llmCfg = cfg
 	s.llmOn = true
@@ -756,7 +764,8 @@ func (s *Server) chatAgentForProfile(id int64) *agent.ChatAgent {
 	ca.SetGuard(s.agentGuard())
 	ca.SetNonStreaming(nonStreamingResolver(cfg))
 	ca.SetMaxTokens(maxTokensResolver(cfg))
-	ca.SetNoaEnabled(s.m.NoaCompactionEnabled) // 实验功能:noa 上下文压缩(每 run 读)
+	ca.SetNoaEnabled(s.m.NoaCompactionEnabled)   // 实验功能:noa 上下文压缩(每 run 读)
+	ca.SetTaskBindingResolver(s.chatTaskBinding) // spawn_task 回写的当前任务(按会话隔离)
 	s.profMu.Lock()
 	if ex := s.profChatAgents[id]; ex != nil { // lost the race → keep the winner
 		ca = ex
@@ -785,6 +794,30 @@ func (s *Server) chatAgentRef() *agent.ChatAgent {
 	s.cfgMu.Lock()
 	defer s.cfgMu.Unlock()
 	return s.chatAgent
+}
+
+// chatTaskBinding returns the per-conversation TaskBinding that spawn_task
+// writes and task-scoped domain tools read (see agent.TaskBinding). Keyed by
+// the conversation session id, so each chat thread has its own current task.
+func (s *Server) chatTaskBinding(sessionID string) *agent.TaskBinding {
+	s.chatBindMu.Lock()
+	defer s.chatBindMu.Unlock()
+	if s.chatTaskBindings == nil {
+		s.chatTaskBindings = map[string]*agent.TaskBinding{}
+	}
+	b := s.chatTaskBindings[sessionID]
+	if b == nil {
+		b = agent.NewTaskBinding()
+		s.chatTaskBindings[sessionID] = b
+	}
+	return b
+}
+
+// forgetChatTaskBinding drops a deleted conversation's binding.
+func (s *Server) forgetChatTaskBinding(id int64) {
+	s.chatBindMu.Lock()
+	delete(s.chatTaskBindings, s.convBusyKey(id))
+	s.chatBindMu.Unlock()
 }
 
 func (s *Server) Handler() http.Handler {

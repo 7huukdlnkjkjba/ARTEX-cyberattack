@@ -2,8 +2,10 @@ package db
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"net"
+	"net/url"
 	"strconv"
 	"strings"
 )
@@ -259,6 +261,145 @@ WHERE ts.task_id=$1 ORDER BY ts.id`, taskID)
 		out = append(out, t)
 	}
 	return out, rows.Err()
+}
+
+// ScopeHosts is the asset-graph expansion of a task's scope: the hosts, root
+// domains and networks that belong to the target through discovered assets —
+// the task's own assets, assets of a company / ICP scope row, assets matching
+// the scope's domains / IPs, plus the IPs / bound domains / DNS records those
+// assets carry. The guard layer merges these into its in-memory scope set so
+// 目标旗下的资产 pass the hard gate without one task_scope row per host.
+type ScopeHosts struct {
+	Hosts       []string `json:"hosts,omitempty"`
+	RootDomains []string `json:"root_domains,omitempty"`
+	Nets        []string `json:"nets,omitempty"`
+}
+
+// ScopeImpliedHosts expands a task's scope through the asset graph. It is the
+// "旗下资产" half of the hard gate: a host the platform has already discovered
+// and recorded under this task / its company / its scope is treated as in
+// scope. taskID<=0 or no scope rows → empty set (callers fail open there).
+func (s *AssetStore) ScopeImpliedHosts(taskID int64) (*ScopeHosts, error) {
+	out := &ScopeHosts{}
+	if taskID <= 0 {
+		return out, nil
+	}
+	rows, err := s.db.Query(`
+WITH scope AS (
+  SELECT kind, COALESCE(domain,'') AS domain, net, company_id, COALESCE(value,'') AS value
+  FROM task_scope WHERE task_id = $1
+)
+SELECT DISTINCT
+       COALESCE(a.domain,''), COALESCE(a.root_domain,''), COALESCE(a.ip,''), COALESCE(a.url,''),
+       COALESCE(array_to_json(a.bound_domains)::text,'[]'),
+       COALESCE(array_to_json(a.record_value)::text,'[]'),
+       COALESCE(a.c_segment::text,'')
+FROM assets a
+WHERE $1 = ANY(a.task_ids)
+   OR EXISTS (SELECT 1 FROM scope s WHERE s.kind='company' AND s.company_id IS NOT NULL AND a.company_id = s.company_id)
+   OR EXISTS (SELECT 1 FROM scope s WHERE s.kind='icp' AND s.value <> '' AND (
+        lower(regexp_replace(COALESCE(a.icp,''), '[[:space:]]+', '', 'g')) = lower(s.value)
+     OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = lower(s.value)))
+   OR EXISTS (SELECT 1 FROM scope s WHERE s.kind='root_domain' AND s.domain <> '' AND (
+        lower(COALESCE(a.root_domain,'')) = lower(s.domain)
+     OR lower(COALESCE(a.domain,'')) = lower(s.domain)
+     OR lower(COALESCE(a.domain,'')) LIKE '%.' || lower(s.domain)))
+   OR EXISTS (SELECT 1 FROM scope s WHERE s.kind='subdomain' AND s.domain <> '' AND (
+        lower(COALESCE(a.domain,'')) = lower(s.domain)
+     OR lower(COALESCE(a.root_domain,'')) = lower(s.domain)))
+   OR EXISTS (SELECT 1 FROM scope s WHERE s.kind IN ('ip','cidr') AND s.net IS NOT NULL AND s.net >>= try_inet(a.ip))`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	hostSet := map[string]bool{}
+	rootSet := map[string]bool{}
+	netSet := map[string]bool{}
+	addHost := func(v string) {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			return
+		}
+		hostSet[strings.ToLower(strings.TrimSuffix(v, "."))] = true
+	}
+	addRoot := func(v string) {
+		v = strings.TrimSpace(v)
+		if v == "" || net.ParseIP(v) != nil {
+			return
+		}
+		rootSet[strings.ToLower(strings.TrimSuffix(v, "."))] = true
+	}
+	for rows.Next() {
+		var domain, rootDomain, ip, rawURL, boundJSON, recJSON, cseg string
+		if err := rows.Scan(&domain, &rootDomain, &ip, &rawURL, &boundJSON, &recJSON, &cseg); err != nil {
+			return nil, err
+		}
+		addHost(domain)
+		addRoot(rootDomain)
+		addHost(ip)
+		if rawURL != "" {
+			if u, uerr := url.Parse(rawURL); uerr == nil {
+				addHost(u.Hostname())
+			}
+		}
+		var bound []string
+		_ = json.Unmarshal([]byte(boundJSON), &bound)
+		for _, b := range bound {
+			addHost(b)
+		}
+		var recs []string
+		_ = json.Unmarshal([]byte(recJSON), &recs)
+		for _, rv := range recs {
+			for _, part := range strings.Split(rv, ",") {
+				addHost(part)
+			}
+		}
+		if cseg != "" {
+			if _, n, cerr := net.ParseCIDR(strings.TrimSpace(cseg)); cerr == nil {
+				netSet[n.String()] = true
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	// company_scope rules of any company scope row: domain → root-domain suffix,
+	// ip/cidr → network.
+	crows, err := s.db.Query(`
+SELECT cs.kind, COALESCE(cs.domain,''), COALESCE(cs.net::text,'')
+FROM company_scope cs
+JOIN task_scope ts ON ts.task_id=$1 AND ts.kind='company' AND ts.company_id = cs.company_id
+WHERE cs.kind IN ('domain','ip','cidr')`, taskID)
+	if err == nil {
+		for crows.Next() {
+			var kind, d, n string
+			if serr := crows.Scan(&kind, &d, &n); serr != nil {
+				break
+			}
+			switch kind {
+			case "domain":
+				addRoot(d)
+			case "ip", "cidr":
+				if _, ipnet, cerr := net.ParseCIDR(strings.TrimSpace(n)); cerr == nil {
+					netSet[ipnet.String()] = true
+				}
+			}
+		}
+		crows.Close()
+	}
+
+	for h := range hostSet {
+		out.Hosts = append(out.Hosts, h)
+	}
+	for d := range rootSet {
+		out.RootDomains = append(out.RootDomains, d)
+	}
+	for n := range netSet {
+		out.Nets = append(out.Nets, n)
+	}
+	return out, nil
 }
 
 // CoverageAsset is one in-scope asset (used for the untested backlog sample).

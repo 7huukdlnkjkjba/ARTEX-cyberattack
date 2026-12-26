@@ -27,6 +27,7 @@
 | **v0.3.27** | **Metasploit 全自动闭环（完全内置）**：① 协议层内置 `msfrpc`（MessagePack over HTTP，零第三方依赖）直连 `msfrpcd`，删除 `mcp-pymetasploit3`/`fastmcp`/Python 依赖，无需 pip、无需 MCP 行；② `autopwn` 一条命令跑完「扫描 → 识别 → 匹配 → 执行 → 取证 → 后渗透」（CLI + `autopwn_run` 工具，scope 硬闸门）；③ 单文件发行：便携 Ruby + framework 以 trailer 随 exe 分发，首跑自解压到 `%LOCALAPPDATA%\ARTEX\runtime\<hash>\`（内容寻址 + `.ready` 版本戳、zip-slip/长路径防护），后端优先级「已监听 daemon → 本地安装 → 内置运行时」；实测 699 MB → `runtime.zip` 368 MB → `artex-full.exe` 410 MB；脚本 `scripts/build-runtime.ps1` + `build-singlefile.ps1` |
 | **v0.3.28** | **新增内置 nmap 和免费 AI 额度轮替账号池**：FreeLLMAPI 源码提供，明确解决 Token 耗尽问题，池子轮替、不可用即切换、代理直连、无限上下文（1048576）、240s 上游超时、冷却等待、轮替直到成功、300s 预算、流中断干净收尾。内置 nmap 就像 v0.3.27 Metasploit 全自动闭环一样，当 `recon_http` 无法扫描成功甚至失败时，内置 nmap 工具登场。 |
 | **v0.3.29** | **反取证与 Tor 代理池（期 3c）**：新增 `tunnel/torpool` 适配器管理 10 个独立 Tor 实例（SOCKS 38801-38810，控制端口 9051+），通过控制端口 `NEWNYM` 实现秒级 IP 轮换。`taskproxy.go` 的 `pickUpstream()` 自动将 TorPool 作为回落上游：任务隧道 → 全局代理 → **TorPool 健康实例** → 直连。Worker 获得 5 个新工具：`torpool_start`/`torpool_status`/`torpool_rotate`/`torpool_add_global`/`antiforensics_clean`，支持 ETW 补丁、事件日志/Prefetch/ShellBag/Recent/USN Journal 清理、Gutmann/DoD/随机/零填充擦除。启用 `tor_pool_enabled=true` 即可让所有无隧道任务流量自动经 Tor 出网。参考 `tunnel/torpool.go`、`agent/tools_autotorpool.go`、`server/taskproxy.go`、`server/manager.go`。 |
+| **v0.3.30** | **隐藏层（`antiforensics/`）+ 长期记忆系统 + 正式放宽 scope 硬闸**：① 隐藏层（`antiforensics/`，主机与流量隐匿 / 反取证）：Linux eBPF（`getdents64` 隐藏 PID、`sock_diag` 隐藏连接）+ Shell 历史重定向 + 日志原地过滤；Windows ETW 0/1/2/3、AMSI 6/12/ret、间接系统调用（SSN + syscall gadget + 自检）、PEB 伪装、内存执行（`MemExec`）、USN Journal 改写、SetMACE 时间戳、事件日志线程挂起、Coda 备份/恢复；`netcloak/` 域名前置 / uTLS ClientHello 轮换 / UA 轮换 / 请求体填充 / DoH；`Vault` 每任务内存 AES-256-GCM 密钥；`Session` 部署与 LIFO 回滚，`ARTEX_AF_SESSION=1` 时 `exploit_run` 走 `Deploy/Wrap/Close`；CLI `cmd/aptex-af`；② 长期认知记忆（`memory/`）：Hindsight retain / recall / reflect + ALMA 双层存储（向量 + Markdown）、Ebbinghaus 遗忘曲线与回忆强化、四路并行检索（语义 / 关键词 / 实体图 / 时间）+ 加权 RRF、矛盾检测与 mental-model 页面、memory sleep 巩固（去重 / 过期 / 近重复 / 观察合成 / 页面刷新）、策略权重反馈；Agent 工具 `memory_retain`/`memory_recall`/`memory_reflect`/`memory_feedback`/`memory_forget`/`memory_compress`/`memory_remember`（seed 到 mainagent / planner / worker），CLI `artex-memory`，PG 表结构 `db/memory_schema.sql`（pgvector）；③ scope 硬闸放宽（`guard/scope_enforce.go`、`db/task_scope.go`）：主域名 + 全部子域名、登记子域名所在域名族，以及目标旗下资产（任务资产、company / icp / scope 命中资产及其解析 IP、绑定域名、DNS 记录、`c_segment` 网段、资产根域、`company_scope` 规则）全部并入范围；`add_task_scope`/`insert_assets` 写后立即失效范围缓存；修复对话页 `spawn_task` 不回写当前任务导致 `add_task_scope` 报「当前无 task」（run 级 `TaskBinding` + 可选 `task_id`） |
 
 - 内网能力说明：[README-FORK.md](README-FORK.md)、`INTRANET-PIVOT-DESIGN.md`、`HONEYPOT-DETECTION-DESIGN.md`
 - Metasploit 闭环：[MSF-CLOSED-LOOP.md](MSF-CLOSED-LOOP.md)
@@ -37,6 +38,7 @@
 - AI 改 AI：自研闭环（`skill_draft` / `skill_test` / `skill_promote`）：见下文「AI 改 AI：自研闭环（skill_draft / skill_test / skill_promote）」
 - 前端源码审计（`web_audit`）：见下文「前端源码审计（0.3.24）」
 - 成本控制（¥6 会话预算 / DeepSeek 价格表 / 缓存命中计价）：见下文「成本控制（DeepSeek 省钱）」与「省钱小妙招」
+- 隐藏层（`antiforensics/`）/ 长期记忆系统 / 放宽 scope 硬闸：见下文「隐藏层、长期记忆与 scope 放宽（0.3.30）」
 - 完整变更：[CHANGELOG.md](CHANGELOG.md)
 
 ---
@@ -302,6 +304,56 @@ pickUpstream 选择上游：
 | `server/manager.go` | `NewManager()` 初始化 TorPool，注入 `agent.SetTorPool()` |
 | `agent/tools_autotorpool.go` | 5 个 Worker 工具实现 |
 | `agent/tools_insert.go` | `WorkerTools()` 注册新工具 |
+
+
+---
+
+## 隐藏层、长期记忆与 scope 放宽（0.3.30）
+
+### 隐藏层（`antiforensics/`）
+
+`antiforensics/` 是主机与流量层的隐匿 / 反取证实现，按平台与模块分流：
+
+| 平台 / 模块 | 能力 | 位置 |
+|---|---|---|
+| Linux eBPF | `getdents64` exit 钩子把隐藏 PID 的目录项并入前一项（`ps` / `top` / `ls /proc` 不可见）；`sock_diag` kprobe 在 `NETLINK_INET_DIAG` 返回链中抹掉目标 inode / dport（`ss` 不可见）；libbpf loader 常驻持有 link，退出即恢复 | `antiforensics/ebpf/`（`getdents64.bpf.c`、`sock_diag.bpf.c`、`loader.c`、`load.sh`） |
+| Linux 痕迹 | Shell 历史重定向到 `/tmp/.del` → `/dev/null`（可写 rc 持久化）；日志原地过滤（read → filter → seek(0) → write → truncate，同 inode，支持备份 / 保留 mtime） | `antiforensics/linux.go`、`filter.go` |
+| Windows 遥测 | ETW mode 0/1/2/3（mode 3 按 ThreatIntelligence provider 抑制，可卸载恢复）；AMSI 6/12/ret 补丁；间接系统调用（解析 ntdll SSN、syscall gadget、`NtClose(0)` 自检、`CallNt`） | `windows.go`、`windows_syscall.go` |
+| Windows 进程 | PEB 伪装（子进程假镜像路径 / 假命令行）；内存执行 `MemExec`（PE 映像或 Shellcode，不落盘）；任务内存 Vault（AES-256-GCM，销毁清零） | `windows_spoof.go`、`memexec_windows.go`、`vault.go` |
+| Windows 痕迹 | USN Journal `USN_RECORD_V2` 记录改写（离线文件 / `\\.\X:\$Extend\$UsnJrnl:$J`）；SetMACE 同步 `$SI/$FN` 时间戳；事件日志线程挂起 / 恢复；Coda 备份 / 恢复；任务档案销毁 | `usn.go`、`windows_usn.go`、`windows_tools.go`、`vault.go` |
+| 流量隐匿 | `netcloak/`：域名前置（TLS SNI ≠ HTTP Host）、uTLS ClientHello 轮换（JA3 变化）、UA 轮换、请求体分桶填充、DoH 解析；本地 HTTP 代理转发前置流量 | `antiforensics/netcloak/` |
+| 部署会话 | `Session`（`Deploy` / `Run` / `Close`）：Windows 顺序「间接系统调用自检 → ETW mode 3 → AMSI 补丁」，Linux 启动 libbpf loader；清理按 LIFO 回滚；`ARTEX_AF_SESSION=1` 时 `exploit_run` 走 `Deploy/Wrap/Close` | `session.go`、`session_linux.go`、`session_windows.go`、`server/antiforensics_exec.go` |
+| CLI | `cmd/aptex-af`：Windows（deploy / etw / amsi / selfcheck / ssn / indirect / usn / setmace / coda / eventlog-suspend / eventlog-resume）、Linux（history / history-persist / snippet / filter / filter-backup / filter-keep-mtime） | `cmd/aptex-af/` |
+
+已知边界（eBPF 路径）：`bpftool` 仍可枚举已加载程序与 map；已知 PID 直接访问 `/proc/<pid>` 仍可达；只挂 `getdents64` 时 `ss` 仍列出连接；当前环境无 clang / libbpf，`load.sh` 与加载验证为 NOT RUN（见 `antiforensics/ebpf/README.md`）。
+
+### 长期记忆系统（memory）
+
+- `memory/`：Hindsight 的 retain / recall / reflect 架构 + ALMA 双层存储（向量索引 + 人类可读 Markdown/YAML frontmatter 档案）+ openclaw-memory 的 Markdown 平面。
+- 记忆类型：`world_fact` / `experience` / `observation` / `strategy` / `mental_model`；持久度 `permanent` / `temporary`。
+- 生命周期：Ebbinghaus 遗忘曲线 `R = exp(-days / S)`、回忆强化（`Reinforce`）、过期与归档、精确去重 + 向量近重复聚类 + 边界合并（`Sleep` 三层）、矛盾检测与 superseded 失效、压缩等级（原始 → 摘要 → 页面）。
+- 检索：语义 / 关键词 BM25 / 实体图 / 时间 四路并行 → 加权 RRF 融合 → 证据质量重排 → token 预算裁剪；`Feedback` 按有用 / 无用反馈自适应调整四路权重。
+- Agent 工具（seed 到 mainagent / planner / worker）：`memory_retain`、`memory_recall`、`memory_reflect`、`memory_feedback`、`memory_forget`、`memory_compress`、`memory_remember`（`agent/tools_memory.go`，引擎经 `ToolSet.SetMemoryEngine` 注入）。
+- CLI：`cmd/artex-memory`（retain / recall / reflect / sleep / feedback / forget / compress / remember / page / export / stats）。
+- PostgreSQL 表结构：`db/memory_schema.sql`（`memory_banks` / `memory_items` / `memory_pages` / `memory_sleep_runs`，需 pgvector）。
+
+### 放宽 scope 硬闸
+
+`guard/scope_enforce.go` 的范围判定集合（同时作用于 Bash / shell_open / WebFetch 拦截链与 `HostInTaskScope` 宿主工具）扩展为：
+
+| 来源 | 放行范围 |
+|---|---|
+| `root_domain` | 主域名 + 全部子域名 |
+| `subdomain` | 精确子域名 + 其主域名与同根子域名（`db.RootDomain`） |
+| `ip` / `cidr` | 原样 |
+| 任务资产（`assets.task_ids` 含 taskID） | 资产域名 / URL 主机 / IP / `bound_domains` / `record_value`（A/AAAA/CNAME）/ `c_segment` 网段 / `root_domain`（及其子域） |
+| `company` 范围 | 公司名下全部资产 + `company_scope` 的 domain / ip / cidr 规则 |
+| `icp` 范围 | `icp` / `app_icp` 匹配的资产 |
+| 与 scope 域名 / IP 匹配的资产（含其它任务已发现的同域资产） | 同上，全部字段并入 |
+
+- 实现：`db.AssetStore.ScopeImpliedHosts`（`db/task_scope.go`）展开资产图，`guard.loadScope` 通过可选接口 `ScopeAssetStore` 合并（`mergeScopeAssets`）。
+- `add_task_scope` / `insert_assets` 成功后立即 `guard.InvalidateScopeCache`，无需等 30s TTL。
+- 同时修复：对话页编排 agent `spawn_task` 后当前任务不回写，导致 `add_task_scope` 报「需要任务上下文(当前无 task)」——新增 run 级 `TaskBinding`（`agent/taskbinding.go`），`spawn_task` 回写新任务 id，`add_task_scope` / `insert_assets` / `list_assets` / `list_untested_assets` 统一走 `effectiveTaskID(ctx)`，并给 `add_task_scope` 增加可选 `task_id` 参数。
 
 ---
 

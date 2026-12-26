@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/honeydetect"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -206,7 +207,7 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 				}, "type"),
 			},
 		}, "assets"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			if t.as == nil {
 				return actool.Errorf("insert_assets 未启用: AssetStore 未初始化"), nil
 			}
@@ -216,9 +217,10 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 			if err := json.Unmarshal(in, &a); err != nil {
 				return actool.Errorf("invalid input: " + err.Error()), nil
 			}
-			// task_id 由程序权威赋值(worker: SetTaskID)，不接受模型传入——避免模型漏传/错传
-			// 导致资产未归任务或归错任务。无任务上下文的调用方(auto/pentest/chat)其 t.taskID=0。
-			taskID := t.taskID
+			// task_id 由程序权威赋值(worker: SetTaskID；chat 编排 agent: spawn_task 回写的
+			// run-scoped TaskBinding)，不接受模型传入——避免模型漏传/错传导致资产归错任务。
+			// 无任务上下文的调用方其 effectiveTaskID=0。
+			taskID := t.effectiveTaskID(ctx)
 
 			type result struct {
 				Index int    `json:"index"`
@@ -237,8 +239,8 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 			// 拦截规则 = 全局 ∪ 任务级 block；允许规则 = 任务级 allow。
 			blockRules, _ := t.as.ListAssetInterceptRules()
 			var allowRules []db.AssetInterceptRule
-			if t.taskID > 0 {
-				if tb, ta, err := t.as.TaskInterceptRulesSplit(t.taskID); err == nil {
+			if taskID > 0 {
+				if tb, ta, err := t.as.TaskInterceptRulesSplit(taskID); err == nil {
 					blockRules = append(blockRules, tb...)
 					allowRules = ta
 				}
@@ -383,6 +385,10 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 				}
 			}
 
+			if taskID > 0 {
+				// 新登记/自动入范围的资产会立即参与硬闸判定，清掉 30s 的范围缓存。
+				guard.InvalidateScopeCache(taskID)
+			}
 			return jsonResult(map[string]any{
 				"results": results,
 				"errors":  errs,
@@ -459,24 +465,36 @@ func (t *ToolSet) addTaskScope() actool.CoreTool {
 			"kind":    str("[单条] company / root_domain / subdomain / ip / cidr / icp / keyword"),
 			"value":   str("[单条] 公司名或id / 域名 / IP / CIDR / ICP / 关键词"),
 			"reason":  str("加入依据(用于审计)，务必填写"),
+			"task_id": str("可选：目标任务 id。仅无任务上下文的编排 agent（对话页）需要指定已有任务时填写；任务内 agent 与 spawn_task 之后的同轮调用可省略（自动用当前任务）。"),
 		}),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			if t.as == nil {
 				return actool.Errorf("add_task_scope 未启用: AssetStore 未初始化"), nil
 			}
-			if t.taskID <= 0 {
-				return actool.Errorf("add_task_scope 需要任务上下文(当前无 task)"), nil
-			}
+			// 任务内的 agent 用自己的 taskID；chat 页这类无任务上下文的编排 agent
+			// 用 run ctx 上的 TaskBinding（spawn_task 创建任务时回写）。
+			taskID := t.effectiveTaskID(ctx)
 			type scopeEntry struct {
 				Kind  string `json:"kind"`
 				Value string `json:"value"`
 			}
 			var a struct {
-				Entries    []scopeEntry `json:"entries"`
-				scopeEntry              // 单条模式
-				Reason     string       `json:"reason"`
+				Entries    []scopeEntry    `json:"entries"`
+				scopeEntry                 // 单条模式
+				Reason     string          `json:"reason"`
+				TaskID     json.RawMessage `json:"task_id"`
 			}
 			_ = json.Unmarshal(in, &a)
+			if taskID <= 0 {
+				// 仅无任务上下文的编排 agent（对话页）可显式指定目标任务；任务内的 agent
+				// 仍由程序权威赋值，不接受模型传入的 task_id。
+				if n := pid(a.TaskID); n > 0 {
+					taskID = n
+				}
+			}
+			if taskID <= 0 {
+				return actool.Errorf("add_task_scope 需要任务上下文(当前无 task)：请先调用 spawn_task 创建任务，或传 task_id 指定目标任务"), nil
+			}
 			items := a.Entries
 			if len(items) == 0 {
 				items = []scopeEntry{a.scopeEntry}
@@ -484,12 +502,15 @@ func (t *ToolSet) addTaskScope() actool.CoreTool {
 			var added []map[string]any
 			errs := map[string]string{}
 			for i, e := range items {
-				ts, err := t.as.AddAgentScope(t.taskID, strings.TrimSpace(e.Kind), e.Value, a.Reason, "agent")
+				ts, err := t.as.AddAgentScope(taskID, strings.TrimSpace(e.Kind), e.Value, a.Reason, "agent")
 				if err != nil {
 					errs[strconv.Itoa(i)] = err.Error()
 					continue
 				}
 				added = append(added, map[string]any{"kind": ts.Kind, "domain": ts.Domain, "net": ts.Net, "value": ts.Value, "company_id": ts.CompanyID})
+			}
+			if len(added) > 0 {
+				guard.InvalidateScopeCache(taskID)
 			}
 			out := map[string]any{"added": added}
 			if len(errs) > 0 {
@@ -514,11 +535,12 @@ func (t *ToolSet) listUntestedAssets() actool.CoreTool {
 			"page":      intp("页码，从 1 起（默认 1）"),
 			"page_size": intp("每页数量（默认 10）"),
 		}),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			if t.as == nil {
 				return actool.Errorf("list_untested_assets 未启用: AssetStore 未初始化"), nil
 			}
-			if t.taskID <= 0 || t.ts == nil {
+			taskID := t.effectiveTaskID(ctx)
+			if taskID <= 0 || t.ts == nil {
 				return actool.Errorf("list_untested_assets 需要任务上下文"), nil
 			}
 			var a struct {
@@ -534,7 +556,7 @@ func (t *ToolSet) listUntestedAssets() actool.CoreTool {
 				a.PageSize = 10
 			}
 			offset := (a.Page - 1) * a.PageSize
-			assets, total, err := t.as.ListUntestedAssetsWithSources(t.taskID, strings.TrimSpace(a.Type), a.PageSize, offset)
+			assets, total, err := t.as.ListUntestedAssetsWithSources(taskID, strings.TrimSpace(a.Type), a.PageSize, offset)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
@@ -543,7 +565,7 @@ func (t *ToolSet) listUntestedAssets() actool.CoreTool {
 			for _, c := range assets {
 				ids = append(ids, c.ID)
 			}
-			full, _ := t.as.GetByIDsInScope(t.taskID, ids)
+			full, _ := t.as.GetByIDsInScope(taskID, ids)
 			byID := map[int64]*db.Asset{}
 			for _, x := range full {
 				byID[x.ID] = x
@@ -614,7 +636,7 @@ func (t *ToolSet) listAssets() actool.CoreTool {
 			"limit":  intp("返回上限，默认 10（可选）"),
 			"offset": intp("分页偏移，默认 0（可选）"),
 		}),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			if t.as == nil {
 				return actool.Errorf("list_assets 未启用: AssetStore 未初始化"), nil
 			}
@@ -631,15 +653,16 @@ func (t *ToolSet) listAssets() actool.CoreTool {
 				a.Limit = 10
 			}
 
+			taskID := t.effectiveTaskID(ctx)
 			var assets []*db.Asset
 			var err error
 			switch {
 			case a.ID > 0:
-				assets, err = t.as.GetByIDsInScope(t.taskID, []int64{a.ID})
+				assets, err = t.as.GetByIDsInScope(taskID, []int64{a.ID})
 			case len(a.IDs) > 0:
-				assets, err = t.as.GetByIDsInScope(t.taskID, a.IDs)
+				assets, err = t.as.GetByIDsInScope(taskID, a.IDs)
 			case a.DSL != "":
-				assets, err = t.as.QueryDSLInScope(a.DSL, a.Type, t.taskID, a.Limit, a.Offset)
+				assets, err = t.as.QueryDSLInScope(a.DSL, a.Type, taskID, a.Limit, a.Offset)
 			default:
 				return actool.Errorf("未传 id/ids 时 dsl 不能为空：不允许无条件查询全部资产，请提供查询条件"), nil
 			}

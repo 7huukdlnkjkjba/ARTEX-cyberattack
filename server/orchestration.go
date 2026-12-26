@@ -58,7 +58,7 @@ func (s *Server) hostTools() ([]actool.CoreTool, map[string][]string) {
 	tools = append(tools, s.tunnelTools()...)        // 隧道四件套(期 3a),默认绑 worker
 	tools = append(tools, s.reverseTools()...)       // 反弹监听(期 5),默认绑 worker
 	tools = append(tools, s.msfTools()...)           // Metasploit 决策层(msf_plan/msf_next/msf_execute),默认绑 worker
-	tools = append(tools, s.wafBypassTools()...)      // 通用 WAF 绕过引擎(waf_bypass_run),默认绑 worker
+	tools = append(tools, s.wafBypassTools()...)     // 通用 WAF 绕过引擎(waf_bypass_run),默认绑 worker
 	custom, err := s.customTools()
 	if err != nil {
 		log.Printf("[custom-tool] 加载失败: %v", err)
@@ -268,7 +268,7 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 			"plan_heartbeat_seconds": map[string]any{"type": "integer", "description": "可选：planner 心跳触发间隔(秒)。距上轮规划结束/任务开始满该值且期间无触发 → 触发一轮规划(兜底死锁 + 唤醒去监督飞行中的 worker)。留空或 0 = 默认 600(10min)；"},
 			"seed_first_intent":      map[string]any{"type": "boolean", "description": "可选：对于简单任务可开启，创建时直接下发一条种子意图(内容=描述+目标)让 worker 免等首轮 planner 直接开跑测试；默认 false(走标准先规划再执行)。"},
 		}, "description", "goal"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				Description          string          `json:"description"`
 				Goal                 string          `json:"goal"`
@@ -336,6 +336,13 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 				if id, e := strconv.ParseInt(t.ID, 10, 64); e == nil {
 					_ = s.m.PG().SetParentRef(id, a.ParentRef)
 				}
+			}
+			// 回写当前调用方的「当前任务」：chat 页这类无任务上下文的编排 agent，其域工具
+			// 来自共享的 server 级 ToolSet(taskID=0)，不能改共享实例；绑定挂在 run ctx 的
+			// TaskBinding 上，后续 add_task_scope / insert_assets 等就会落到刚建的任务。
+			// 任务内的 mainagent 没有该 binding，自己的 taskID 不受影响。
+			if id, e := strconv.ParseInt(t.ID, 10, 64); e == nil {
+				agent.BindActiveTask(ctx, id)
 			}
 			// 共享的建后流程,与 HTTP 建任务(server.go createTask)复用同一段 launchTask:
 			// seed + 后台可见地做目标分解(第0轮/LLM步骤/逐条goal) + engine.Run。
@@ -534,7 +541,7 @@ func (s *Server) seedOrchestrationTools() {
 // reaches an old DB otherwise. Preserves each tool's agent binding + enabled flag.
 // Bump the flag whenever these tools' schemas/descriptions change in code.
 func (s *Server) refreshBuiltinToolSchemas() {
-	const flag = "tool_schema_refresh_v7_list_facts_paging"
+	const flag = "tool_schema_refresh_v8_add_task_scope_task_id"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -552,7 +559,7 @@ func (s *Server) refreshBuiltinToolSchemas() {
 	//     SeedTool 首插入only，旧库已 seed 的 schema 否则收不到这个新参数。
 	//   - list_facts：改为分页，新增 limit/before/q 入参；旧库已 seed 的空 schema 否则
 	//     在工具管理页显示「无参数」，模型也拿不到这几个参数说明。
-	refreshBuiltin := map[string]bool{"goal_met": true, "insert_assets": true, "list_facts": true}
+	refreshBuiltin := map[string]bool{"goal_met": true, "insert_assets": true, "list_facts": true, "add_task_scope": true}
 	for _, sd := range agent.BuiltinToolSeeds() {
 		if !refreshBuiltin[sd.Key] {
 			continue

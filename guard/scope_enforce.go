@@ -8,7 +8,10 @@
 // 本文件补上这一层。设计取舍：
 //
 //  1. 默认 fail-closed：命中范围外的目标一律阻断，不做静默放行。越界探测在真实
-//     世界是法律风险，不是可用性问题。
+//     世界是法律风险，不是可用性问题。放宽口径（2026-12）：目标主域名及其子域名、
+//     登记的子域名所在域名族，以及目标旗下的资产（任务/公司/ICP/范围名下的资产图
+//     主机、解析 IP、绑定域名、DNS 记录、网段）都视为在范围内，见 loadScope /
+//     mergeScopeAssets。
 //  2. 无 scope 时 fail-open 并留审计：任务尚未登记任何 scope 时（开局拆目标阶段）
 //     放行，避免把 bootstrapping 打死；但每次放行都记审计，便于事后对账。
 //  3. 只拦「能解析出目标标识」的调用：解析不出主机/域名的命令放行（例如 ls、
@@ -23,6 +26,7 @@ package guard
 import (
 	"context"
 	"encoding/json"
+	"log"
 	"net"
 	"regexp"
 	"strconv"
@@ -39,6 +43,15 @@ import (
 // 是为了能在测试里注入假实现，也让本层不依赖 db 包的具体形状。
 type ScopeStore interface {
 	ListTaskScope(taskID int64) ([]db.TaskScope, error)
+}
+
+// ScopeAssetStore 是 ScopeStore 的可选资产图扩展。注入了实现它的 store 时，
+// loadScope 会把「目标旗下的资产」并入范围集合：本任务资产、company/icp 范围
+// 命中的资产、与 scope 域名/IP 匹配的资产，以及这些资产携带的解析 IP、绑定
+// 域名、DNS 记录与网段。这样已发现并登记在任务/企业/范围名下的主机不需要逐条
+// task_scope 行也能过硬闸（放宽点：主域名 + 子域名 + 旗下资产）。
+type ScopeAssetStore interface {
+	ScopeImpliedHosts(taskID int64) (*db.ScopeHosts, error)
 }
 
 var (
@@ -93,6 +106,8 @@ type taskScopeSet struct {
 	// 这类行意味着"范围由别处定义"，遇到判定不了的目标时应转人工，而不是静默拒绝。
 	unresolved bool
 	rows       int
+	// assetHosts 是由资产图展开补进来的主机/根域条数（审计/日志用）。
+	assetHosts int
 }
 
 // loadScope 取任务的范围集合，带 TTL 缓存。
@@ -115,6 +130,17 @@ func loadScope(taskID int64) *taskScopeSet {
 		return nil
 	}
 	set := buildScopeSet(rows)
+	if set.rows > 0 {
+		// 放宽硬闸：把目标旗下的资产并入范围（主域名/子域名之外，任务与公司资产
+		// 图里已登记的 IP、绑定域名、DNS 记录、网段同样视为在范围内）。
+		if as, ok := st.(ScopeAssetStore); ok {
+			if h, herr := as.ScopeImpliedHosts(taskID); herr == nil && h != nil {
+				mergeScopeAssets(set, h)
+			} else if herr != nil {
+				log.Printf("[guard][scope] task %d 资产图范围展开失败(仅用静态 scope 行): %v", taskID, herr)
+			}
+		}
+	}
 	scopeCacheMu.Lock()
 	scopeCache[taskID] = cachedScope{at: now, scope: set}
 	scopeCacheMu.Unlock()
@@ -144,6 +170,10 @@ func buildScopeSet(rows []db.TaskScope) *taskScopeSet {
 		case "subdomain":
 			if d := normalizeScopeHost(firstNonEmpty(r.Domain, r.Value)); d != "" {
 				set.hosts[d] = true
+				// 放宽：目标子域名同时放开其主域名与同根子域名（目标域名族）。
+				if root, _ := db.RootDomain(d); root != "" && root != d {
+					set.rootDomains[root] = true
+				}
 			}
 		case "ip":
 			// add_task_scope 把 IP 存在 net 列（cidr 类型，形如 127.0.0.1/32），
@@ -174,6 +204,45 @@ func buildScopeSet(rows []db.TaskScope) *taskScopeSet {
 		}
 	}
 	return set
+}
+
+// mergeScopeAssets folds the asset-graph expansion into the static scope set.
+// Exact hosts (asset domains, URL hosts, IPs, bound domains, DNS record values)
+// become exact-host matches; asset root domains become suffix matches; asset
+// c_segments / company networks become CIDR matches.
+func mergeScopeAssets(set *taskScopeSet, h *db.ScopeHosts) {
+	if set == nil || h == nil {
+		return
+	}
+	for _, v := range h.Hosts {
+		v = normalizeScopeHost(v)
+		if v == "" {
+			continue
+		}
+		if ip := net.ParseIP(v); ip != nil {
+			set.ips[ip.String()] = true
+			continue
+		}
+		if !set.hosts[v] {
+			set.hosts[v] = true
+			set.assetHosts++
+		}
+	}
+	for _, v := range h.RootDomains {
+		v = normalizeScopeHost(v)
+		if v == "" || net.ParseIP(v) != nil {
+			continue
+		}
+		if !set.rootDomains[v] {
+			set.rootDomains[v] = true
+			set.assetHosts++
+		}
+	}
+	for _, v := range h.Nets {
+		if _, n, err := net.ParseCIDR(strings.TrimSpace(v)); err == nil {
+			set.nets = append(set.nets, n)
+		}
+	}
 }
 
 func firstNonEmpty(vals ...string) string {

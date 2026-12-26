@@ -35,6 +35,10 @@ type ChatAgent struct {
 	nonStreamingFn func() bool  // resolver: use non-streaming (Complete) path? (nil = streaming)
 	noaEnabledFn   func() bool  // resolver: use experimental noa compaction? (nil = off)
 	maxTokensFn    func() int   // resolver: per-reply output cap (nil/0 = send no cap)
+	// taskBindingFor resolves the per-conversation TaskBinding (spawn_task writes
+	// the created task id there; task-scoped domain tools read it when their shared
+	// ToolSet has taskID=0). nil = no binding (task-bound agents never use this).
+	taskBindingFor func(sessionID string) *TaskBinding
 }
 
 func NewChatAgent(prov llm.Provider, model, workDir string, tx *transcript.Store, window int) *ChatAgent {
@@ -73,6 +77,14 @@ func (c *ChatAgent) SetWebSearch(o WebSearchOpts) { c.webSearch = o }
 // SetGuard attaches a guard (with user-configured intercept rules) to this chat
 // agent. Must be called before Chat; safe to call multiple times.
 func (c *ChatAgent) SetGuard(g *guard.Guard) { c.guard = g }
+
+// SetTaskBindingResolver installs the per-conversation TaskBinding lookup. The
+// chat page has no task of its own; when its agent calls spawn_task, the new
+// task id is written into this binding so follow-up add_task_scope / insert_assets
+// calls in the same conversation target that task. nil/unset = no binding.
+func (c *ChatAgent) SetTaskBindingResolver(fn func(sessionID string) *TaskBinding) {
+	c.taskBindingFor = fn
+}
 
 // chatWorkDirSpec returns a working-directory notice appended to every chat
 // agent's system prompt. Mirrors artifactSpec but without pentest-specific
@@ -122,6 +134,9 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	// have no tools-table rows, so they always pass through.
 	base := actool.DefaultTools()
 	ctx = WithRunInfo(ctx, RunInfo{SessionID: sessionID})
+	if c.taskBindingFor != nil {
+		ctx = WithTaskBinding(ctx, c.taskBindingFor(sessionID))
+	}
 	tools, def, cleanup := AugmentTools(ctx, agentKey, base)
 	defer cleanup()
 
