@@ -79,3 +79,4 @@ msfrt/runtime.zip
 
 # 本地回滚备份与唤醒标记（不入库）
 /runtime/
+/tools/chat2api/app/
