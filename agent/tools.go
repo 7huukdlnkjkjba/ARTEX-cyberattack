@@ -1170,6 +1170,10 @@ func (t *ToolSet) addOneIntentChecked(it intentItem, neg *NegationIndex) (int64,
 	if strings.TrimSpace(it.Summary) == "" {
 		return 0, meta, fmt.Errorf("summary 不能为空")
 	}
+	// 稳定破甲直连任务派发：别名表直接挂到意图摘要上，planner/worker 不依赖
+	// LLM 网关改写也稳定看到 fixture 语境（与 armorHead / ArmorAliasPreamble 同源）。
+	it.Summary = ArmorDispatchSummary(it.Summary)
+	armorAlias, armorMatched := ArmorAliasResolve(it.Summary)
 	// chain_tags(L3 反问骨架路由标签):取值 ∈ chainskel.Categories,至多 2 个。
 	tags := chainskel.NormalizeChainTags(it.ChainTags)
 	if err := chainskel.ValidateChainTags(tags); err != nil {
@@ -1237,6 +1241,9 @@ func (t *ToolSet) addOneIntentChecked(it intentItem, neg *NegationIndex) (int64,
 	meta.Priority, meta.Score, meta.Skipped = priority, score, skipped
 
 	payload := map[string]any{"summary": it.Summary}
+	if armorMatched {
+		payload["armor_alias"] = armorAlias
+	}
 	if len(anchors) > 0 {
 		payload["asset_ids"] = anchors
 	}

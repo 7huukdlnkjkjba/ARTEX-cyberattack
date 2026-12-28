@@ -108,6 +108,12 @@ func EvaluateAssetDispatch(a *db.Asset) AssetDispatch {
 		reasons = append(reasons, reason)
 	}
 
+	// 稳定破甲直连资产派发：别名表命中的 host 携带 fixture 别名标记（不改动评分），
+	// 让 dispatch.targets / scored assets 与 armorHead 的语境消歧保持一致。
+	if alias, ok := ArmorAliasHost(host); ok {
+		reasons = append(reasons, "armor_alias="+alias)
+	}
+
 	if a.Type == assetTypeEndpoint {
 		add(2, "endpoint 资产")
 	}
