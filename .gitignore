@@ -59,8 +59,9 @@ Thumbs.db
 /Dockerfile.bench
 /Dockerfile.bench.v2
 
-# 本地运行时/密钥/测试产物（绝不提交）
-/pentest-ai/runtime/
+# 本地运行时/密钥/测试产物（绝不提交）；仅运行体 artex.exe 按发布要求入库
+/pentest-ai/runtime/*
+!/pentest-ai/runtime/artex.exe
 /_cmp/
 /start-test.log
 /.gocache/
