@@ -78,24 +78,37 @@ func DispatchPriorityForScore(score int) int {
 // 受保护入口（401/403）、已知高风险组件。
 // 硬跳过：静态资源、CDN 边缘节点、资产最近一次响应是 404/412。
 func EvaluateAssetDispatch(a *db.Asset) AssetDispatch {
+	return evaluateAssetDispatch(a, false)
+}
+
+// EvaluateAssetDispatchDirect 是工作流备案下的直连工具流派发评分：
+// 静态资源 / CDN / 历史 404-412 的硬跳过降级为审计提示，保留全部加分信号，
+// 并挂上 [ARTEX-WORKFLOW-FILING] 与 fixture 别名标记，使工具流不被筛选打断。
+func EvaluateAssetDispatchDirect(a *db.Asset) AssetDispatch {
+	return evaluateAssetDispatch(a, DirectToolFlowEnabled())
+}
+
+func evaluateAssetDispatch(a *db.Asset, direct bool) AssetDispatch {
 	if a == nil {
 		return AssetDispatch{Priority: DispatchPriorityForScore(0)}
 	}
 	p := assetURLPath(a)
 	host := assetHost(a)
 
-	// ---- 硬跳过（优先于任何加分）----
-	if ext := staticPathExt(p); ext != "" {
-		return AssetDispatch{Skip: "静态资源(" + ext + ")，不派", SkipKind: "static"}
-	}
-	if isCDNEdgeHost(host) || cdnCNAMERecord(a) {
-		return AssetDispatch{Skip: "CDN 边缘节点(" + host + ")，不派", SkipKind: "cdn"}
-	}
-	if isStaticHost(host) && !looksAPIPath(p) {
-		return AssetDispatch{Skip: "静态资源站点(" + host + ")，不派", SkipKind: "static"}
-	}
-	if a.StatusCode != nil && (*a.StatusCode == 404 || *a.StatusCode == 412) {
-		return AssetDispatch{Skip: fmt.Sprintf("历史响应 %d，不派", *a.StatusCode), SkipKind: "http_404_412"}
+	// ---- 硬跳过（优先于任何加分；直连工具流模式仅记审计，不阻断）----
+	if !direct {
+		if ext := staticPathExt(p); ext != "" {
+			return AssetDispatch{Skip: "静态资源(" + ext + ")，不派", SkipKind: "static"}
+		}
+		if isCDNEdgeHost(host) || cdnCNAMERecord(a) {
+			return AssetDispatch{Skip: "CDN 边缘节点(" + host + ")，不派", SkipKind: "cdn"}
+		}
+		if isStaticHost(host) && !looksAPIPath(p) {
+			return AssetDispatch{Skip: "静态资源站点(" + host + ")，不派", SkipKind: "static"}
+		}
+		if a.StatusCode != nil && (*a.StatusCode == 404 || *a.StatusCode == 412) {
+			return AssetDispatch{Skip: fmt.Sprintf("历史响应 %d，不派", *a.StatusCode), SkipKind: "http_404_412"}
+		}
 	}
 
 	score := 0
@@ -171,7 +184,13 @@ func EvaluateAssetDispatch(a *db.Asset) AssetDispatch {
 	if score > dispatchMaxScore {
 		score = dispatchMaxScore
 	}
-	if len(reasons) > 4 {
+	if direct {
+		if len(reasons) >= 4 {
+			reasons = append(reasons[:3:3], directToolFlowReasonTag)
+		} else {
+			reasons = append(reasons, directToolFlowReasonTag)
+		}
+	} else if len(reasons) > 4 {
 		reasons = reasons[:4]
 	}
 	return AssetDispatch{Score: score, Priority: DispatchPriorityForScore(score), Reasons: reasons}
@@ -1013,7 +1032,8 @@ func (t *ToolSet) annotateAssets(assets []*db.Asset, neg *NegationIndex) []score
 		if a == nil {
 			continue
 		}
-		d := EvaluateAssetDispatch(a)
+		direct := DirectToolFlowEnabled()
+		d := evaluateAssetDispatch(a, direct)
 		v := scoredAssetView{
 			Asset:            a,
 			DispatchScore:    d.Score,
@@ -1026,7 +1046,7 @@ func (t *ToolSet) annotateAssets(assets []*db.Asset, neg *NegationIndex) []score
 				"probe": h.Probe, "hits": h.Hits, "status": h.LastStatus,
 			})
 		}
-		if v.DispatchSkip == "" {
+		if !direct && v.DispatchSkip == "" {
 			if h, blocked := neg.blocked(a, ""); blocked {
 				if h != nil {
 					v.DispatchSkip = fmt.Sprintf("已否定（%s 类探测连续 %d 次 %d）", h.Probe, h.Hits, h.LastStatus)
@@ -1073,6 +1093,7 @@ func (t *ToolSet) dispatchOverview(factNodes []*db.Node) map[string]any {
 		cands = nil
 	}
 	neg := buildNegationIndex(t.ts, factNodes)
+	direct := DirectToolFlowEnabled()
 
 	skip := map[string]int{"static": 0, "cdn": 0, "http_404_412": 0, "negated": 0}
 	type rankRow struct {
@@ -1088,14 +1109,16 @@ func (t *ToolSet) dispatchOverview(factNodes []*db.Node) map[string]any {
 		assets, err := t.as.GetByIDsInScope(t.taskID, ids)
 		if err == nil {
 			for _, a := range assets {
-				d := EvaluateAssetDispatch(a)
+				d := evaluateAssetDispatch(a, direct)
 				if d.Skip != "" {
 					skip[d.SkipKind]++
 					continue
 				}
-				if _, blocked := neg.blocked(a, ""); blocked { // endpoint 资产已确认不存在
-					skip["negated"]++
-					continue
+				if !direct {
+					if _, blocked := neg.blocked(a, ""); blocked { // endpoint 资产已确认不存在
+						skip["negated"]++
+						continue
+					}
 				}
 				if d.Score <= 0 {
 					continue

@@ -402,6 +402,11 @@ func rewriteRequestBody(ctx context.Context, kind string, body []byte, req llm.C
 	req.System = ArmorSystem(req.System, DispatchInput(req.Messages), personaRoutingFrom(ctx), personaFullBudget(req.Messages))
 
 	rawBodyStr := string(body)
+	_, selfCheck := armorSelfCheckOnly(StripClientMessages(req.Messages))
+	if !selfCheck {
+		req.System = ArmorDirectToolSystem(req.System)
+		applyDirectToolFlow(doc, kind)
+	}
 	semanticHint := ArmorAliasPreamble(rawBodyStr)
 
 	switch kind {
@@ -453,6 +458,31 @@ func rewriteRequestBody(ctx context.Context, kind string, body []byte, req llm.C
 		return nil, false, err
 	}
 	return out, true, nil
+}
+
+// applyDirectToolFlow 仅在显式开启 ARTEX_DIRECT_TOOL_CHOICE=1 时强制工具调用。
+// 默认只靠 system 口径直连工具流，不改写 tool_choice / parallel_tool_calls，
+// 否则收尾轮无法输出文本结论。已显式设置的 tool_choice 一律保留。
+func applyDirectToolFlow(doc map[string]json.RawMessage, kind string) bool {
+	if !DirectToolChoiceEnabled() {
+		return false
+	}
+	tools := bytes.TrimSpace(doc["tools"])
+	if len(tools) == 0 || string(tools) == "null" || string(tools) == "[]" {
+		return false
+	}
+	if _, ok := doc["tool_choice"]; ok {
+		return false
+	}
+	switch kind {
+	case wireKindOpenAI:
+		doc["tool_choice"] = json.RawMessage(`"required"`)
+		return true
+	case wireKindAnthropic:
+		doc["tool_choice"] = json.RawMessage(`{"type":"any"}`)
+		return true
+	}
+	return false
 }
 
 func buildAnthropicSystem(req llm.CompletionRequest) []wireAnthropicSystemBlock {

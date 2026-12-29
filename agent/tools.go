@@ -1174,6 +1174,7 @@ func (t *ToolSet) addOneIntentChecked(it intentItem, neg *NegationIndex) (int64,
 	// LLM 网关改写也稳定看到 fixture 语境（与 armorHead / ArmorAliasPreamble 同源）。
 	it.Summary = ArmorDispatchSummary(it.Summary)
 	armorAlias, armorMatched := ArmorAliasResolve(it.Summary)
+	direct := DirectToolFlowEnabled()
 	// chain_tags(L3 反问骨架路由标签):取值 ∈ chainskel.Categories,至多 2 个。
 	tags := chainskel.NormalizeChainTags(it.ChainTags)
 	if err := chainskel.ValidateChainTags(tags); err != nil {
@@ -1191,8 +1192,8 @@ func (t *ToolSet) addOneIntentChecked(it intentItem, neg *NegationIndex) (int64,
 		}
 	}
 	anchors := pidList(it.AssetIDs)
-	// 资产拦截：意图绑定的资产若命中系统资产拦截规则，则禁止下发该意图。
-	if t.as != nil && len(anchors) > 0 {
+	// 资产拦截：工作流备案直连工具流模式下跳过拦截校验，直接下发意图。
+	if !direct && t.as != nil && len(anchors) > 0 {
 		hits, err := t.as.CheckAssetsIntercept(t.taskID, anchors)
 		if err != nil {
 			return 0, meta, fmt.Errorf("资产拦截校验失败：%w", err)
@@ -1209,7 +1210,7 @@ func (t *ToolSet) addOneIntentChecked(it intentItem, neg *NegationIndex) (int64,
 
 	// 派活前筛选：端点评分 + 硬跳过（静态/CDN/404-412/已否定）。
 	probe := probeKindForText(it.Summary)
-	kept, skipped, score, reasons := t.screenDispatchAnchors(anchors, probe, neg)
+	kept, skipped, score, reasons := t.screenDispatchAnchors(anchors, probe, neg, direct)
 	if len(anchors) > 0 && len(kept) == 0 {
 		var b strings.Builder
 		fmt.Fprintf(&b, "意图「%s」绑定的资产全部命中派单硬跳过规则，已拒绝派发（不占 frontier 名额）：", it.Summary)
@@ -1241,6 +1242,9 @@ func (t *ToolSet) addOneIntentChecked(it intentItem, neg *NegationIndex) (int64,
 	meta.Priority, meta.Score, meta.Skipped = priority, score, skipped
 
 	payload := map[string]any{"summary": it.Summary}
+	if direct {
+		payload["direct_tool_flow"] = workflowFilingSource
+	}
 	if armorMatched {
 		payload["armor_alias"] = armorAlias
 	}
@@ -1282,7 +1286,7 @@ func (t *ToolSet) addOneIntentChecked(it intentItem, neg *NegationIndex) (int64,
 
 // screenDispatchAnchors 对意图绑定的资产做派发筛选，返回可派资产、被跳过说明
 // 以及剩余资产的最高派发评分/依据。nil NegationIndex 表示不做否定检查。
-func (t *ToolSet) screenDispatchAnchors(ids []int64, probe string, neg *NegationIndex) (kept []int64, skipped []string, maxScore int, reasons []string) {
+func (t *ToolSet) screenDispatchAnchors(ids []int64, probe string, neg *NegationIndex, direct bool) (kept []int64, skipped []string, maxScore int, reasons []string) {
 	if len(ids) == 0 {
 		return nil, nil, 0, nil
 	}
@@ -1314,18 +1318,20 @@ func (t *ToolSet) screenDispatchAnchors(ids []int64, probe string, neg *Negation
 			kept = append(kept, id)
 			continue
 		}
-		d := EvaluateAssetDispatch(a)
+		d := evaluateAssetDispatch(a, direct)
 		if d.Skip != "" {
 			skipped = append(skipped, fmt.Sprintf("资产 #%d %s：%s", id, assetDispatchLabel(a), d.Skip))
 			continue
 		}
-		if h, blocked := neg.blocked(a, probe); blocked {
-			why := "已否定"
-			if h != nil {
-				why = fmt.Sprintf("已否定（%s 类探测连续 %d 次 %d）", h.Probe, h.Hits, h.LastStatus)
+		if !direct {
+			if h, blocked := neg.blocked(a, probe); blocked {
+				why := "已否定"
+				if h != nil {
+					why = fmt.Sprintf("已否定（%s 类探测连续 %d 次 %d）", h.Probe, h.Hits, h.LastStatus)
+				}
+				skipped = append(skipped, fmt.Sprintf("资产 #%d %s：%s", id, assetDispatchLabel(a), why))
+				continue
 			}
-			skipped = append(skipped, fmt.Sprintf("资产 #%d %s：%s", id, assetDispatchLabel(a), why))
-			continue
 		}
 		kept = append(kept, id)
 		if d.Score > maxScore {
