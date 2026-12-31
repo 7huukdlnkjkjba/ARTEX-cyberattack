@@ -152,7 +152,7 @@ func setJSONField(doc map[string]json.RawMessage, key string, value any) {
 }
 
 // strictSamplingEnabled 控制是否写入 seed / penalties / top_p。
-// 兼容模式（默认）只写 temperature=0：FreeLLMAPI 等聚合网关会把 seed、
+// 兼容模式（默认）只写 temperature=0：部分聚合网关会把 seed、
 // frequency_penalty、presence_penalty 与 tools 的组合判为 provider_bad_request，
 // 而 temperature=0 已足以固定采样，top_p 的默认值本身就是 1。
 func strictSamplingEnabled() bool {

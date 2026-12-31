@@ -54,9 +54,6 @@ echo        若已注册服务，请用管理员执行: sc start ARTEX-PG
 goto :fail
 
 :postgres_ready
-rem ---------- 1.5 Chat2API 唤醒守护（点击「内置免费模型池」开关即拉起） ----------
-pwsh -NoProfile -ExecutionPolicy Bypass -File "%PA%\scripts\start-chat2api-watcher.ps1"
-
 rem ---------- 2. ARTEX backend (127.0.0.1:8787 / proxy 8788) ----------
 pwsh -NoProfile -ExecutionPolicy Bypass -File "%STARTPS1%"
 if errorlevel 1 goto :backend_failed

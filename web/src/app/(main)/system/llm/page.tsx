@@ -108,12 +108,6 @@ const PROVIDER_PRESETS: {
   },
 ];
 
-// Chat2API（https://github.com/xiaoY233/Chat2API）是本地聚合代理桌面端：把
-// DeepSeek / GLM / Kimi / MiniMax / Qwen / Z.ai 等网页账号转成 OpenAI 兼容接口，
-// 0 成本复用已有账号。默认代理端口 8080，属于本地端点，API Key 可以留空。
-// 端口与模型名都可在 Chat2API 里改，这里的值只是把最常见的一套装进表单。
-const CHAT2API_BASE_URL = "http://127.0.0.1:8080/v1";
-const CHAT2API_DEFAULT_MODEL = "deepseek-v4-pro";
 
 function cooldownText(secs: number) {
   if (secs <= 0) return "";
@@ -423,7 +417,7 @@ function FreePoolCard({ onChanged }: { onChanged: () => void }) {
       const r = await api.freePoolToggle(on);
       if (on) {
         if (r.warning) toast.info(r.warning);
-        else toast.success(`免费池已启用${r.activated ? `：${r.activated}` : ""}（已唤醒 Chat2API）`);
+        else toast.success(`免费池已启用${r.activated ? `：${r.activated}` : ""}`);
       } else toast.info("免费池已关闭（当前激活配置保持不变）");
       await load();
       onChanged();
@@ -566,7 +560,6 @@ function FreePoolCard({ onChanged }: { onChanged: () => void }) {
         </div>
 
         <p className="text-muted-foreground text-xs">
-          点击右侧开关即唤醒内置 Chat2API 并接入免费池（首次需在 Chat2API 登录一个供应商账号）；
           FreeLLMAPI / Ollama 等本机免 Key 来源在运行时自动入池，OpenRouter / Groq / Gemini 免费档可自行添加 Key。
           启用会打开「轮询配置」的故障转移：当前来源被限流或报错时自动换下一个池成员，不会把任务卡死。
         </p>
@@ -769,17 +762,6 @@ function ProfileSheet({
     toast.info(`已填入 ${p.label} 官方端点与常用模型，可点右侧刷新按钮加载模型列表确认`);
   }
 
-  /** One-click Chat2API: local free model source, OpenAI wire format, key optional. */
-  function applyChat2APIPreset() {
-    setFormat("openai");
-    setBaseUrl(CHAT2API_BASE_URL);
-    if (!name.trim()) setName("Chat2API 免费模型");
-    if (!model.trim()) setModel(CHAT2API_DEFAULT_MODEL);
-    toast.info(
-      "已填入 Chat2API 端点（默认 http://127.0.0.1:8080/v1）。先启动 Chat2API 并登录至少一个供应商账号，" +
-        "再点模型右侧刷新按钮从 /models 拉取；Key 可留空，端口/模型名以 Chat2API 设置为准",
-    );
-  }
 
   async function save() {
     if (!name.trim() || !model.trim()) {
@@ -943,22 +925,6 @@ function ProfileSheet({
                 </Button>
               ))}
             </div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-muted-foreground text-xs">免费模型源：</span>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                className="h-7 gap-1 px-2 text-xs"
-                title={`Chat2API 本地代理（默认 ${CHAT2API_BASE_URL}）：把网页账号转成 OpenAI 兼容接口，0 成本`}
-                onClick={applyChat2APIPreset}
-              >
-                Chat2API
-                <Badge variant="outline" className="border-emerald-500/50 px-1 text-[10px] text-emerald-600">
-                  免费
-                </Badge>
-              </Button>
-            </div>
             <div className="flex flex-wrap gap-1.5">
               <Button type="button" variant="outline" size="sm" className="h-7 px-2 text-xs" onClick={() => applyLocalPreset("http://127.0.0.1:11434/v1", "qwen2.5:7b")}>
                 Ollama
@@ -976,13 +942,6 @@ function ProfileSheet({
             <p className="text-muted-foreground text-xs">
               本地/LAN 端点（localhost、127.0.0.1、10/172.16–31/192.168、*.local、compose 服务名）可以留空 Key；
               模型需要支持 OpenAI tool calling（qwen2.5、llama3.1+ 等）。
-            </p>
-            <p className="text-muted-foreground text-xs">
-              <b>Chat2API 免费源（内置）</b>：后端启动时会自动建好「Chat2API（免费）」配置（默认{" "}
-              <code>{CHAT2API_BASE_URL}</code>，不自动激活）。唤醒方式是点击上方「内置免费模型池」开关：
-              会自动拉起 Chat2API 并开启代理，登录账号后即可直接使用；
-              也可以在这里点「Chat2API」新建一条。模型名用 Chat2API 里映射的名称（如 <code>deepseek-v4-pro</code>、
-              <code>glm-5.1</code>），同机运行 Key 可留空，跨机/开启鉴权时填 Chat2API 生成的 <code>sk-</code> Key。
             </p>
             <p className="text-muted-foreground text-xs">
               Anthropic 格式留空 Base URL 时会默认请求 <code>api.anthropic.com</code>。使用 DeepSeek 等第三方

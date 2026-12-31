@@ -65,20 +65,6 @@ type freeSource struct {
 func builtinFreeSources() []freeSource {
 	return []freeSource{
 		{
-			Key:      "chat2api",
-			Name:     "Chat2API（内置唤醒）",
-			BaseURL:  chat2apiBaseURL,
-			Models:   []string{chat2apiDefaultModel},
-			Keyless:  true,
-			Tools:    true,
-			DocsURL:  "https://github.com/xiaoY233/Chat2API",
-			Note:     "点「内置免费模型池」开关自动唤醒；0 成本复用本机网页账号",
-			RPS:      1,
-			RPM:      30,
-			ContextK: chat2apiContextWindowK,
-			Local:    true,
-		},
-		{
 			Key:      "freellmapi",
 			Name:     "FreeLLMAPI (AI轮替池)",
 			BaseURL:  "http://127.0.0.1:3001/v1",
@@ -515,14 +501,6 @@ func (s *Server) ensureFreePoolSeed() {
 			continue
 		}
 		if p, ok := byBase[normalizeBaseURL(src.BaseURL)]; ok && (src.Keyless || p.APIKey != "") {
-			// 内置 Chat2API 配置默认 PoolExclude=true（避免未唤醒时被轮询）。
-			// 唤醒后把它纳入故障转移链，让点击免费池即可真正用上。
-			if src.Key == "chat2api" && p.PoolExclude {
-				p.PoolExclude = false
-				if _, err := s.m.pg.SaveProfile(p); err != nil {
-					log.Printf("[free-pool] seed %s: include: %v", src.Key, err)
-				}
-			}
 			if _, err := s.m.pg.AddFreePoolAccount(src.Key, "", p.ID); err != nil {
 				log.Printf("[free-pool] seed %s: link: %v", src.Key, err)
 			}
@@ -776,8 +754,6 @@ func (s *Server) pgFreePoolActivate(w http.ResponseWriter, r *http.Request) {
 		for _, res := range results {
 			detail = append(detail, fmt.Sprintf("%s: %s", res.acc.ProfileName, res.err))
 		}
-		// 免费池已唤醒但尚未登录供应商账号（Chat2API 返回 503）时，不把
-		// OperationException 弹成红框错误：保持原激活配置，给出明确提示。
 		_ = s.m.pg.SetBool(settingFreePoolOn, true)
 		log.Printf("[free-pool] 暂无可用来源，保持原激活配置：%s", strings.Join(detail, "；"))
 		writeJSON(w, 200, map[string]any{
@@ -823,10 +799,6 @@ func (s *Server) pgFreePoolToggle(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, 200, map[string]any{"ok": true, "enabled": false})
 		return
-	}
-	_, wakeErr := wakeChat2API()
-	if wakeErr != nil {
-		log.Printf("[chat2api] 唤醒未完成：%v", wakeErr)
 	}
 	s.ensureFreePoolSeed()
 	s.pgFreePoolActivate(w, r)

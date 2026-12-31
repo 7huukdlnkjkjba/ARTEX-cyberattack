@@ -891,7 +891,7 @@ API Key 留空，保存后「设为激活」即可。
 
 ### 内置免费模型池（0 成本，免 Key 起步）
 
-除 Chat2API 外，ARTEX 还自带一套**免费账号池**：来源目录内置、成员是普通 LLM 配置，
+ARTEX 自带一套**免费账号池**：来源目录内置、成员是普通 LLM 配置，
 不需要任何外部程序就能开跑。入口在 **系统 → LLM 配置** 顶部的「内置免费模型池」卡片。
 
 | 来源 | 免 Key | 说明 |
@@ -936,44 +936,6 @@ API Key 留空，保存后「设为激活」即可。
   可在配置卡片里改；跑多任务时别把限速拉满，否则会看到大量 429/402；
 - 免费来源的可用性不在我们控制范围内，目录里加新来源只需改 `server/freepool.go` 的
   `builtinFreeSources()`。
-
-### 免费模型源：Chat2API（内置，0 成本）
-
-[Chat2API](https://github.com/xiaoY233/Chat2API) 是本地桌面端聚合代理：它驱动 DeepSeek、GLM、Kimi、
-MiniMax、Qwen、Z.ai 等官方 Web UI，把这些账号额度转成 **OpenAI 兼容接口**，等于不额外花钱就能给 ARTEX
-供模型。ARTEX 只当它是普通的 OpenAI 兼容端点，无需改代码。
-
-**内置配置**：首次启动（连上 PostgreSQL）时，ARTEX 会自动建好一条名为 **`Chat2API（免费）`** 的 LLM 配置
-（`openai` 格式、`http://127.0.0.1:8080/v1`、默认模型 `deepseek-v4-pro`、本地端点免 Key）。它**不会自动激活**，
-也不会参与故障转移轮询，避免 Chat2API 没开时把请求带走；只有你手动「设为激活」才启用。删掉后下次启动会重新内置。
-
-使用步骤：
-
-1. 启动 Chat2API 桌面端，在「供应商」页添加账号并完成登录（OAuth / Token 均可），确认「代理」已启动；
-2. 记下代理端口（默认 `8080`，可在 Chat2API 设置里改；注意别和本机 llama.cpp 的 8080 撞车）；
-3. ARTEX 打开 **系统 → LLM 配置**，列表里已有 `Chat2API（免费）`：
-   - 直接点卡片上的 **设为激活** 即可；模型不是 `deepseek-v4-pro` 时点「编辑」，用模型右侧刷新按钮从
-     `/models` 拉取后选中（如 `glm-5.1`、`kimi-k2.6`）；
-   - 也可以不激活内置项，**新建**一个并点 Base URL 下方的 **Chat2API** 预设，效果相同；
-4. API Key 留空（同机 `127.0.0.1` 属本地端点）；若在 Chat2API 里开启了 Key 校验，则填它生成的 `sk-...`。
-
-不想开 UI 也可以用环境变量：
-
-```bash
-export ARTEX_LLM_PROVIDER=openai
-export ARTEX_LLM_BASE_URL=http://127.0.0.1:8080/v1
-export ARTEX_LLM_MODEL=deepseek-v4-pro
-# 不设置 OPENAI_API_KEY（本地端点会补占位 Key）
-```
-
-注意：
-
-- Chat2API 默认只监听 `127.0.0.1`；与 ARTEX 不同机时，先在 Chat2API 设置里把监听地址改成 `0.0.0.0`，
-  再把这里的 `127.0.0.1` 换成 Chat2API 所在机器的 IP（注意其默认端口 8080）；
-- Chat2API 的工具调用是通过提示词模拟的，兼容 Cherry Studio / Kilo Code 这类客户端；ARTEX 的 planner
-  依赖严格 tool calling，复杂任务建议优先选原生支持 function calling 的模型，或在 Chat2API 里调整
-  「工具调用」相关设置；
-- 网页账号有频控，跑多任务时把 LLM 配置里的「每秒/每分钟请求」限制调低，避免账号被限流。
 
 **并发**：每个任务的 work agent 数在「系统设置」里配置（默认 3）。
 
